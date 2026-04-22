@@ -1,0 +1,1 @@
+tcc -ms -O -G MEMSWEEP.C  
