@@ -4,10 +4,6 @@
  * Each chunk is read repeatedly in a tight loop, and elapsed time
  * is accumulated into 64K buckets.
  *
- * Output includes:
- *   - raw PIT counts
- *   - approximate milliseconds
- *   - ratio vs bucket 0
  *
  * Turbo C 2.0 compatible
  * 7-bit ASCII only
@@ -23,7 +19,7 @@
 #define MEMSWEEP_VERSION_MINOR  0
 #define MAX_BUCKETS         16U
 #define DEFAULT_CHUNK_SIZE  1024U
-#define DEFAULT_PASSES      8U
+#define DEFAULT_PASSES      1U
 #define BUCKET_SIZE         0x10000UL
 
 typedef struct TIMERSTAMP_tag
@@ -38,7 +34,9 @@ static unsigned long g_max_addr = 0UL;
 static unsigned g_num_buckets = 0U;
 static unsigned g_conv_kb = 0U;
 
-static unsigned long g_bucket_counts[MAX_BUCKETS];
+static unsigned long g_cold_bucket_counts[MAX_BUCKETS];
+static unsigned long g_warm_bucket_counts[MAX_BUCKETS];
+
 static unsigned long g_bucket_sum[MAX_BUCKETS];
 
 static unsigned pit_read0(void)
@@ -99,11 +97,6 @@ static unsigned long timer_diff_counts(const TIMERSTAMP* a, const TIMERSTAMP* b)
         return cb - ca;
 
     return 0UL;
-}
-
-static unsigned long counts_to_ms(unsigned long counts)
-{
-    return (counts + 596UL) / 1193UL;
 }
 
 static unsigned detect_conventional_kb(void)
@@ -237,28 +230,150 @@ static int init_memory_layout(void)
     return 1;
 }
 
-static unsigned long read_chunk_repeated(unsigned long linear_addr, unsigned bytes_this_chunk)
+/* -------------------------------------------------------------------- */
+/* TIMING / REPORT HELPERS                                               */
+/* -------------------------------------------------------------------- */
+
+#define PIT_HZ 1193182UL
+
+static unsigned long counts_to_us(unsigned long counts)
 {
-    unsigned seg, ofs;
+    /* Rounded integer microseconds */
+    return (counts * 1000000UL + (PIT_HZ / 2UL)) / PIT_HZ;
+}
+
+static unsigned long counts_to_ms(unsigned long counts)
+{
+    /* Rounded integer milliseconds */
+    return (counts * 1000UL + (PIT_HZ / 2UL)) / PIT_HZ;
+}
+
+
+static unsigned long calc_ns_per_byte(unsigned long milliseconds, unsigned long numbytes)
+{
+   if (numbytes == 0UL)
+        return 0UL;
+
+    /* Prescale to avoid overflow */
+    numbytes = numbytes / 100UL;
+    return (milliseconds * 10000UL + (numbytes / 2UL)) / numbytes;
+}
+
+static void print_fixed_2(unsigned long v100)
+{
+    cprintf("%3lu.%02lu", v100 / 100UL, v100 % 100UL);
+}
+
+/* -------------------------------------------------------------------- */
+/* ADDRESS / READ HELPERS                                                */
+/* -------------------------------------------------------------------- */
+
+static unsigned char far* linear_to_far_ptr(unsigned long linear_addr)
+{
+    return (unsigned char far*)MK_FP((unsigned)(linear_addr >> 4),
+        (unsigned)(linear_addr & 0x0FUL));
+}
+
+static unsigned char read_chunk_once_ptr(unsigned char far* p, unsigned bytes_this_chunk)
+{
+    /*
+    register unsigned n16;
+    register unsigned tail;
+    */
+
+    register unsigned char sum = 0;
+    register unsigned  n16 = bytes_this_chunk >> 4;
+    /*
+    tail = bytes_this_chunk & 0x0F;
+    */
+    while (n16--)
+    {
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+        sum += (*p++);
+    }
+    /*
+    while (tail--)
+        sum += (unsigned long)(*p++);
+    */
+    return sum;
+}
+
+static unsigned char read_chunk_repeated_ptr(unsigned char far* base, unsigned bytes_this_chunk)
+{
+    register unsigned pass;
+    register unsigned n16;
+    /*
+    register unsigned tail;
+    */
     unsigned char far* p;
-    unsigned pass;
-    unsigned i;
-    unsigned long sum;
-
-    seg = (unsigned)(linear_addr >> 4);
-    ofs = (unsigned)(linear_addr & 0x0FUL);
-    p = (unsigned char far*)MK_FP(seg, ofs);
-
-    sum = 0UL;
+    unsigned char sum = 0UL;
 
     for (pass = 0; pass < g_inner_passes; ++pass)
     {
-        for (i = 0; i < bytes_this_chunk; ++i)
-            sum += (unsigned long)p[i];
+        p = base;
+        n16 = bytes_this_chunk >> 4;
+        /*
+        tail = bytes_this_chunk & 0x0F;
+        */
+        while (n16--)
+        {
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+            sum += (*p++);
+        }
+        /*
+        while (tail--)
+            sum += (unsigned long)(*p++);
+        */
     }
 
     return sum;
 }
+
+/* -------------------------------------------------------------------- */
+/* GLOBAL ACCUMULATORS                                                   */
+/* -------------------------------------------------------------------- */
+
+/* Existing:
+ *   g_cold_bucket_counts[]
+ *   g_warm_bucket_counts[]
+ *   g_bucket_sum[]
+ *
+ * Add these:
+ */
+static unsigned long g_cold_bucket_bytes[16];
+static unsigned long g_warm_bucket_bytes[16];
+
+/* -------------------------------------------------------------------- */
+/* SWEEP                                                                 */
+/* -------------------------------------------------------------------- */
 
 static void run_sweep(void)
 {
@@ -267,15 +382,22 @@ static void run_sweep(void)
     unsigned bucket;
     unsigned bytes_this_chunk;
     unsigned long remain;
-    TIMERSTAMP t0, t1;
+    unsigned char far* p;
+    TIMERSTAMP cold_t0, cold_t1;
+    TIMERSTAMP warm_t0, warm_t1;
     unsigned long counts;
-    unsigned long sum;
+    unsigned char cold_sum;
+    unsigned char warm_sum;
     unsigned long next_report;
 
     for (i = 0; i < g_num_buckets; ++i)
     {
-        g_bucket_counts[i] = 0UL;
+        g_cold_bucket_counts[i] = 0UL;
+        g_warm_bucket_counts[i] = 0UL;
         g_bucket_sum[i] = 0UL;
+
+        g_cold_bucket_bytes[i] = 0UL;
+        g_warm_bucket_bytes[i] = 0UL;
     }
 
     next_report = 0UL;
@@ -292,14 +414,25 @@ static void run_sweep(void)
         else
             bytes_this_chunk = (unsigned)remain;
 
-        timer_now(&t0);
-        sum = read_chunk_repeated(addr, bytes_this_chunk);
-        timer_now(&t1);
+        p = linear_to_far_ptr(addr);
 
-        counts = timer_diff_counts(&t0, &t1);
+        timer_now(&cold_t0);
+        cold_sum = read_chunk_once_ptr(p, bytes_this_chunk);
+        timer_now(&cold_t1);
 
-        g_bucket_counts[bucket] += counts;
-        g_bucket_sum[bucket] += sum;
+        timer_now(&warm_t0);
+        warm_sum = read_chunk_once_ptr(p, bytes_this_chunk);
+        timer_now(&warm_t1);
+
+        counts = timer_diff_counts(&cold_t0, &cold_t1);
+        g_cold_bucket_counts[bucket] += counts;
+        g_cold_bucket_bytes[bucket] += (unsigned long)bytes_this_chunk;
+
+        counts = timer_diff_counts(&warm_t0, &warm_t1);
+        g_warm_bucket_counts[bucket] += counts;
+        g_warm_bucket_bytes[bucket] += (unsigned long)bytes_this_chunk; /* *(unsigned long)g_inner_passes; */
+
+        g_bucket_sum[bucket] += cold_sum + warm_sum;
 
         if (addr >= next_report)
         {
@@ -311,7 +444,7 @@ static void run_sweep(void)
             if (end_addr >= g_max_addr)
                 end_addr = g_max_addr - 1UL;
 
-            cprintf("Bucket %u  %05lXh-%05lXh\r\n",
+            cprintf("Segment %u  %05lXh-%05lXh\r\n",
                 bucket,
                 start_addr,
                 end_addr);
@@ -321,36 +454,31 @@ static void run_sweep(void)
     }
 }
 
+/* -------------------------------------------------------------------- */
+/* RESULTS                                                               */
+/* -------------------------------------------------------------------- */
+
 static void print_results(void)
 {
     unsigned i;
+    unsigned long cold_ms, warm_ms, warm_ms0;
+    unsigned long cold_ns_read_100, warm_ns_read_100;
+    unsigned long cold_ns_byte_100, warm_ns_byte_100;
     unsigned long start_addr, end_addr;
-    unsigned long ms0;
-    unsigned long ms;
-    unsigned long max_counts;
-    unsigned long ratio100;
-
-    max_counts = 0UL;
-    for (i = 0; i < g_num_buckets; ++i)
-    {
-        if (g_bucket_counts[i] > max_counts)
-            max_counts = g_bucket_counts[i];
-    }
-    ms0 = counts_to_ms(g_bucket_counts[0]);
+    unsigned long warm_ratio;
 
     cprintf("\r\n");
-    cprintf("MEMSWEEP RESULTS\r\n");
-    cprintf("----------------\r\n");
-    cprintf("Version      : %d.%d\r\n", MEMSWEEP_VERSION_MAJOR, MEMSWEEP_VERSION_MINOR);
-    cprintf("Detected RAM : %u KB conventional\r\n", g_conv_kb);
-    cprintf("Chunk size   : %u bytes\r\n", g_chunk_size);
+    cprintf("MEMORY SWEEP RESULTS\r\n");
+    cprintf("--------------------\r\n");
     cprintf("Inner passes : %u\r\n", g_inner_passes);
-    cprintf("Buckets      : %u (64K each)\r\n", g_num_buckets);
-    cprintf("Range        : 00000h-%05lXh\r\n", g_max_addr - 1UL);
+    cprintf("Chunk size   : %u bytes\r\n", g_chunk_size);
     cprintf("\r\n");
 
-    cprintf("Bucket  Address Range     PITs        mS    Ratio\r\n");
-    cprintf("------  -------------  ----------   ------  -----\r\n");
+    cprintf("Segment  Address Range   Milliseconds  NanoSec/byte   Relative\r\n");
+    cprintf("                         Cold   Warm   Cold   Warm   Performance\r\n");
+    cprintf("------  --------------  ------ ------  -----  -----  ------------\r\n");
+
+    warm_ms0 = counts_to_ms(g_warm_bucket_counts[0]);
 
     for (i = 0; i < g_num_buckets; ++i)
     {
@@ -359,27 +487,24 @@ static void print_results(void)
         if (end_addr >= g_max_addr)
             end_addr = g_max_addr - 1UL;
 
-        ms = counts_to_ms(g_bucket_counts[i]);
+        cold_ms = counts_to_ms(g_cold_bucket_counts[i]);
+        warm_ms = counts_to_ms(g_warm_bucket_counts[i]);
 
-        if (ms0 != 0UL)
-            ratio100 = ((ms * 100UL) + (ms0 / 2UL)) / ms0;
+        if (warm_ms0 != 0UL)
+            warm_ratio = ((warm_ms * 100UL) + (warm_ms0 / 2UL)) / warm_ms0;
         else
-            ratio100 = 0UL;
+            warm_ratio = 0UL;
 
-        cprintf("%3u      %05lX-%05lX  %10lu %8lu  %2lu.%02lu\r\n",
-            i,
-            start_addr,
-            end_addr,
-            g_bucket_counts[i],
-            ms,
-            ratio100 / 100UL,
-            ratio100 % 100UL);
+        cold_ns_byte_100 = calc_ns_per_byte(cold_ms, g_cold_bucket_bytes[i]);
+        warm_ns_byte_100 = calc_ns_per_byte(warm_ms, g_warm_bucket_bytes[i]);
+
+        cprintf("%3u     %05lXh-%05lXh   %5lu  %5lu",
+            i, start_addr, end_addr, cold_ms, warm_ms);
+
+        cprintf("   %3lu  %3lu", cold_ns_byte_100, warm_ns_byte_100);
+
+        cprintf("    %2lu.%02lu\r\n", warm_ratio / 100UL, warm_ratio % 100UL);
     }
-
-    cprintf("\r\n");
-    cprintf("Ratio is relative to bucket 0.\r\n");
-    cprintf("Around 1.00 means same speed as bucket 0.\r\n");
-    cprintf("Higher ratio means slower reads.\r\n");
 }
 
 int main(int argc, char** argv)
@@ -405,7 +530,7 @@ int main(int argc, char** argv)
     cprintf("\r\n");
     cprintf("Detected RAM : %u KB conventional\r\n", g_conv_kb);
     cprintf("Sweep range  : 00000h-%05lXh\r\n", g_max_addr - 1UL);
-    cprintf("Buckets      : %u of 64K\r\n", g_num_buckets);
+    cprintf("Segments     : %u of 64K\r\n", g_num_buckets);
     cprintf("Chunk size   : %u bytes\r\n", g_chunk_size);
     cprintf("Inner passes : %u\r\n", g_inner_passes);
     cprintf("\r\n");
